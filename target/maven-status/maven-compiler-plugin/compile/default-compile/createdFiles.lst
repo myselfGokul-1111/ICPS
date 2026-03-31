@@ -1,7 +1,12 @@
 com\mycompany\icps\AssessorForm.class
 com\mycompany\icps\PolicyholderForm.class
 com\mycompany\icps\ServiceProviderForm.class
+com\mycompany\icps\SessionManager.class
+com\mycompany\icps\ValidationUtil.class
 com\mycompany\icps\MongoDBConnection.class
 com\mycompany\icps\Main.class
+com\mycompany\icps\PasswordUtil.class
+com\mycompany\icps\LoginForm.class
 com\mycompany\icps\PolicyForm.class
 com\mycompany\icps\ClaimForm.class
+com\mycompany\icps\SessionManager$Role.class

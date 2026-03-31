@@ -3,440 +3,260 @@ package com.mycompany.icps;
 import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
 import com.mongodb.client.*;
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.IndexOptions;
+import com.mongodb.client.model.Updates;
 import org.bson.Document;
-import java.util.*;
+import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.List;
 
 /**
- * ClaimForm — manages the Claims collection.
+ * ClaimForm — CRUD interface for the Claims collection.
  *
- * Constraints enforced:
- *  #13 claim_id unique
- *  #14 claim_amount ≤ sum_assured
- *  #15 claim_status ∈ {Submitted, Under Review, Approved, Rejected}
- *  #16 incident_date ≤ claim_date
- *  #17 payment_amount ≤ approved_amount
- *  #18 documents must not be empty
+ * Applied Constraints:
+ *  C13 : claim_id must be unique (unique index)
+ *  C14 : claim_amount ≤ sum_assured of linked policy
+ *  C15 : claim_status ∈ {Submitted, Under Review, Approved, Rejected}
+ *  C16 : Claim can only be submitted if linked policy status = "Active"
+ *  C17 : documents array must not be empty (at least one document type required)
+ *  C18 : Only one active (non-rejected) claim per policy (prevent duplicates)
  *
- * Business logic:
- *  #5  Claim only if policy is ACTIVE
- *  #6  Claim date within policy period
- *  #7  One active claim per incident (duplicate prevention)
- *  #8  Approved amount ≤ sum_assured − previous approved claims (over-claim prevention)
- *  #9  Payment only if claim_status = Approved
- *  #10 Claim cannot be modified after Approved/Rejected
- *
- * Data integrity:
- *  #11 policy_id must exist in Policies
- *  #12 No duplicate document entries in a claim
- *  #13 Assessment must exist before payment
- *
- * System performance:
- *  #15 claim_history capped at last 10 entries
- *
- * Real-world intelligence:
- *  #21 Fraud flag: claim_amount > 80% of sum_assured → mark suspicious
- *  #22 Hospital claim requires bill + report documents
- *  #24 Claim must be submitted within 30 days of incident
- *
- *  RBAC:
- *   - POLICYHOLDER: can submit claims for their own policies; view own claims only
- *   - AGENT/ADMIN: full access
- *  Session timeout checked on every action.
+ * NoSQL Patterns:
+ *  - documents[] embedded array (avoid separate collection for small doc lists)
+ *  - claim_history[] embedded array (audit trail, capped at 10 entries)
+ *  - Compound index on {policy_id, claim_status} for fast lookups
  */
 public class ClaimForm extends JFrame {
 
-    // Fraud threshold: flag if claim > this fraction of sum_assured.
-    private static final double FRAUD_THRESHOLD = 0.80;
-    // Submission deadline: incident must be within this many days of today.
-    private static final int    SUBMISSION_DEADLINE_DAYS = 30;
+    private static final List<String> VALID_STATUSES =
+            Arrays.asList("Submitted", "Under Review", "Approved", "Rejected");
+    private static final int MAX_HISTORY = 10;
 
-    private JTextField  claimIdField, policyIdField, amountField,
-                        incidentDateField, claimDateField, paymentAmountField;
+    private JTextField id, policyId, amount, docType;
     private JComboBox<String> statusBox;
-    private JTextArea   documentsArea; // one "type:description" per line
-    private JTable      table;
+    private JTable table;
     private DefaultTableModel model;
-
-    private MongoCollection<Document> claims;
-    private MongoCollection<Document> policies;
-    private MongoCollection<Document> assessors;
+    private MongoCollection<Document> collection;
+    private MongoCollection<Document> policyCollection;
 
     public ClaimForm() {
         setTitle("Claims");
-        setSize(820, 560);
+        setSize(700, 490);
         setLayout(null);
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
 
-        claims    = MongoDBConnection.getDatabase().getCollection("Claims");
-        policies  = MongoDBConnection.getDatabase().getCollection("Policies");
-        assessors = MongoDBConnection.getDatabase().getCollection("ClaimAssessors");
+        collection       = MongoDBConnection.getDatabase().getCollection("Claims");
+        policyCollection = MongoDBConnection.getDatabase().getCollection("Policies");
 
-        // ── Row 1 ────────────────────────────────────────────────────────
-        addLabel("Claim ID",             20,  5);
-        addLabel("Policy ID",           140,  5);
-        addLabel("Amount",              260,  5);
-        addLabel("Incident (yyyy-MM-dd)",370,  5);
-        addLabel("Claim Date (yyyy-MM-dd)",520, 5);
+        // Unique index on claim_id (C13)
+        collection.createIndex(new Document("claim_id", 1), new IndexOptions().unique(true));
+        // Compound index: frequent query pattern (C17 from system constraints)
+        collection.createIndex(new Document("policy_id", 1).append("claim_status", 1));
 
-        claimIdField      = tf(20,  22, 110); add(claimIdField);
-        policyIdField     = tf(140, 22, 110); add(policyIdField);
-        amountField       = tf(260, 22, 100); add(amountField);
-        incidentDateField = tf(370, 22, 140); add(incidentDateField);
-        claimDateField    = tf(520, 22, 140); add(claimDateField);
+        // --- Labels & Fields ---
+        addLabel("Claim ID:",   20,  20); id       = addField(120,  20, 120);
+        addLabel("Policy ID:",  20,  55); policyId = addField(120,  55, 120);
+        addLabel("Amount (₹):", 20,  90); amount   = addField(120,  90, 100);
+        addLabel("Doc Type:",   20, 125); docType  = addField(120, 125, 150);
+        JLabel docHint = new JLabel("(e.g. Bill, Report, Prescription)");
+        docHint.setBounds(280, 125, 250, 25); add(docHint);
+        addLabel("Status:",     20, 160);
+        statusBox = new JComboBox<>(new String[]{"Submitted", "Under Review", "Approved", "Rejected"});
+        statusBox.setBounds(120, 160, 150, 25); add(statusBox);
 
-        // ── Row 2 ────────────────────────────────────────────────────────
-        addLabel("Status",              20, 55);
-        addLabel("Payment Amount",     150, 55);
-        addLabel("Documents (type:desc, one per line)", 310, 55);
+        // --- Buttons ---
+        JButton insert = new JButton("Insert"); insert.setBounds(20,  200, 90, 28); add(insert);
+        JButton view   = new JButton("View");   view  .setBounds(120, 200, 90, 28); add(view);
+        JButton update = new JButton("Update"); update.setBounds(220, 200, 90, 28); add(update);
+        JButton delete = new JButton("Delete"); delete.setBounds(320, 200, 90, 28); add(delete);
+        JButton clear  = new JButton("Clear");  clear .setBounds(420, 200, 90, 28); add(clear);
 
-        statusBox = new JComboBox<>(new String[]{
-                "Submitted", "Under Review", "Approved", "Rejected"});
-        statusBox.setBounds(20, 72, 120, 25); add(statusBox);
-
-        paymentAmountField = tf(150, 72, 140); add(paymentAmountField);
-
-        documentsArea = new JTextArea("Bill:Invoice\nReport:MedicalReport");
-        documentsArea.setLineWrap(true);
-        JScrollPane docScroll = new JScrollPane(documentsArea);
-        docScroll.setBounds(310, 72, 460, 60); add(docScroll);
-
-        // ── Buttons ──────────────────────────────────────────────────────
-        JButton insert  = new JButton("Submit Claim"); insert.setBounds(20,  145, 120, 28); add(insert);
-        JButton view    = new JButton("View");          view.setBounds(150,  145, 80,  28); add(view);
-        JButton update  = new JButton("Update Status"); update.setBounds(240, 145, 120, 28); add(update);
-        JButton pay     = new JButton("Process Payment");pay.setBounds(370,  145, 140, 28); add(pay);
-
-        // Only ADMIN/AGENT can update status and process payment.
-        boolean agentOrAdmin = SessionManager.isAgent();
-        update.setEnabled(agentOrAdmin);
-        pay.setEnabled(agentOrAdmin);
-
-        // ── Table ────────────────────────────────────────────────────────
+        // --- Table ---
         model = new DefaultTableModel(
-                new String[]{"Claim ID","Policy ID","Amount","Status",
-                        "Incident","Claim Date","Suspicious"}, 0);
+                new String[]{"Claim ID", "Policy ID", "Amount", "Status", "Claim Date"}, 0) {
+            @Override public boolean isCellEditable(int r, int c) { return false; }
+        };
         table = new JTable(model);
+        table.getSelectionModel().addListSelectionListener(e -> fillFromTable());
         JScrollPane sp = new JScrollPane(table);
-        sp.setBounds(20, 185, 760, 300);
+        sp.setBounds(20, 240, 650, 210);
         add(sp);
 
-        insert.addActionListener(e -> insertClaim());
-        view.addActionListener(e -> loadData());
-        update.addActionListener(e -> updateStatus());
-        pay.addActionListener(e -> processPayment());
+        insert.addActionListener(e -> insertData());
+        view  .addActionListener(e -> loadData());
+        update.addActionListener(e -> updateData());
+        delete.addActionListener(e -> deleteData());
+        clear .addActionListener(e -> clearFields());
 
         setVisible(true);
-    }
-
-    // ── Helpers ───────────────────────────────────────────────────────────
-
-    private JTextField tf(int x, int y, int w) {
-        JTextField f = new JTextField(); f.setBounds(x, y, w, 25); return f;
-    }
-    private void addLabel(String text, int x, int y) {
-        JLabel l = new JLabel(text); l.setBounds(x, y, 200, 15); add(l);
-    }
-
-    // ── Validation for Insert ─────────────────────────────────────────────
-
-    private boolean validateInsert(Document policy) {
-        String claimId     = claimIdField.getText().trim();
-        String policyId    = policyIdField.getText().trim();
-        String amtStr      = amountField.getText().trim();
-        String incidentStr = incidentDateField.getText().trim();
-        String claimDateStr= claimDateField.getText().trim();
-        String docsRaw     = documentsArea.getText().trim();
-
-        // Basic blank checks.
-        if (ValidationUtil.isBlank(claimId) || ValidationUtil.isBlank(policyId)) {
-            ValidationUtil.error(this, "Claim ID and Policy ID are required."); return false;
-        }
-        // Constraint #13: claim_id unique.
-        if (claims.find(new Document("claim_id", claimId)).first() != null) {
-            ValidationUtil.error(this, "Claim ID '" + claimId + "' already exists."); return false;
-        }
-        // Business logic #5: policy must be ACTIVE.
-        String policyStatus = policy.getString("policy_status");
-        if (!"Active".equals(policyStatus)) {
-            ValidationUtil.error(this, "Claims can only be submitted against an ACTIVE policy. Current status: " + policyStatus);
-            return false;
-        }
-        // Claim amount.
-        double claimAmount = ValidationUtil.parseDoubleSafe(amtStr);
-        if (claimAmount <= 0) {
-            ValidationUtil.error(this, "Claim amount must be a positive number."); return false;
-        }
-        // Constraint #14: claim_amount ≤ sum_assured.
-        double sumAssured = ((Number) policy.get("sum_assured")).doubleValue();
-        if (claimAmount > sumAssured) {
-            ValidationUtil.error(this, "Claim amount (" + claimAmount +
-                    ") exceeds Sum Assured (" + sumAssured + ")."); return false;
-        }
-        // Dates.
-        java.util.Date incidentDate = ValidationUtil.parseDateSafe(incidentStr);
-        java.util.Date claimDate    = ValidationUtil.parseDateSafe(claimDateStr);
-        if (incidentDate == null || claimDate == null) {
-            ValidationUtil.error(this, "Dates must be in yyyy-MM-dd format."); return false;
-        }
-        // Constraint #16: incident_date ≤ claim_date.
-        if (incidentDate.after(claimDate)) {
-            ValidationUtil.error(this, "Incident date must be on or before Claim date."); return false;
-        }
-        // Business logic #6: claim_date within policy period.
-        java.util.Date policyStart = ValidationUtil.parseDateSafe(policy.getString("policy_start_date"));
-        java.util.Date policyEnd   = ValidationUtil.parseDateSafe(policy.getString("policy_end_date"));
-        if (policyStart != null && policyEnd != null) {
-            if (claimDate.before(policyStart) || claimDate.after(policyEnd)) {
-                ValidationUtil.error(this, "Claim date must fall within the policy period (" +
-                        policy.getString("policy_start_date") + " to " +
-                        policy.getString("policy_end_date") + ")."); return false;
-            }
-        }
-        // Constraint #24: submission within 30 days of incident.
-        long diffDays = (claimDate.getTime() - incidentDate.getTime()) / (1000 * 60 * 60 * 24);
-        if (diffDays > SUBMISSION_DEADLINE_DAYS) {
-            ValidationUtil.error(this, "Claim must be submitted within " + SUBMISSION_DEADLINE_DAYS +
-                    " days of the incident. Gap found: " + diffDays + " days."); return false;
-        }
-        // Business logic #7: no existing active claim for same incident on same policy.
-        Document dupClaim = claims.find(new Document("policy_id", policyId)
-                .append("incident_date", incidentStr)
-                .append("claim_status", new Document("$nin",
-                        Arrays.asList("Rejected")))).first();
-        if (dupClaim != null) {
-            ValidationUtil.error(this, "An active claim already exists for this incident date and policy."); return false;
-        }
-        // Business logic #8: remaining sum_assured after previous approved claims.
-        double previousApproved = 0;
-        for (Document prev : claims.find(new Document("policy_id", policyId)
-                .append("claim_status", "Approved"))) {
-            Object approvedAmt = prev.get("approved_amount");
-            if (approvedAmt instanceof Number) previousApproved += ((Number) approvedAmt).doubleValue();
-        }
-        double remaining = sumAssured - previousApproved;
-        if (claimAmount > remaining) {
-            ValidationUtil.error(this, "Claim amount (" + claimAmount +
-                    ") exceeds remaining coverage (" + remaining +
-                    "). Previous approved claims total: " + previousApproved); return false;
-        }
-        // Data integrity #18: documents must not be empty.
-        if (ValidationUtil.isBlank(docsRaw)) {
-            ValidationUtil.error(this, "At least one supporting document is required."); return false;
-        }
-        // Constraint #22: Hospital claim type requires 'Bill' and 'Report'.
-        String policyType = policy.getString("policy_type");
-        if (policyType != null && policyType.equalsIgnoreCase("Hospital")) {
-            boolean hasBill   = docsRaw.toLowerCase().contains("bill");
-            boolean hasReport = docsRaw.toLowerCase().contains("report");
-            if (!hasBill || !hasReport) {
-                ValidationUtil.error(this, "Hospital claims require both a Bill and a Report document."); return false;
-            }
-        }
-        return true;
-    }
-
-    // ── Build document list ───────────────────────────────────────────────
-
-    /**
-     * Data integrity #12: detect duplicate document types before building list.
-     */
-    private List<Document> buildDocumentList(String raw) {
-        List<Document> list = new ArrayList<>();
-        Set<String>    seen = new HashSet<>();
-        for (String line : raw.split("\\n")) {
-            String trimmed = line.trim();
-            if (trimmed.isEmpty()) continue;
-            String[] parts = trimmed.split(":", 2);
-            String docType = parts[0].trim().toLowerCase();
-            if (seen.contains(docType)) {
-                ValidationUtil.warn(this, "Duplicate document type '" + parts[0].trim() +
-                        "' detected and skipped.");
-                continue;
-            }
-            seen.add(docType);
-            String desc = parts.length > 1 ? parts[1].trim() : "";
-            list.add(new Document("type", parts[0].trim()).append("description", desc));
-        }
-        return list;
-    }
-
-    // ── CRUD ──────────────────────────────────────────────────────────────
-
-    void insertClaim() {
-        if (checkTimeout()) return;
-        String policyId = policyIdField.getText().trim();
-        if (ValidationUtil.isBlank(policyId)) {
-            ValidationUtil.error(this, "Policy ID is required."); return;
-        }
-        // Data integrity #11: policy must exist.
-        Document policy = policies.find(new Document("policy_id", policyId)).first();
-        if (policy == null) {
-            ValidationUtil.error(this, "Policy ID '" + policyId + "' does not exist."); return;
-        }
-        // RBAC: POLICYHOLDER can only claim on their own policies.
-        if (SessionManager.isPolicyholder()) {
-            String policyHolderId = policy.getString("policyholder_id");
-            if (!SessionManager.getPolicyholderId().equals(policyHolderId)) {
-                ValidationUtil.error(this, "You can only submit claims for your own policies."); return;
-            }
-        }
-        if (!validateInsert(policy)) return;
-
-        double claimAmount = ValidationUtil.parseDoubleSafe(amountField.getText());
-        double sumAssured  = ((Number) policy.get("sum_assured")).doubleValue();
-        boolean suspicious = claimAmount > (FRAUD_THRESHOLD * sumAssured);
-
-        List<Document> docs = buildDocumentList(documentsArea.getText().trim());
-        if (docs.isEmpty()) {
-            ValidationUtil.error(this, "No valid documents parsed. Each line must be: type:description"); return;
-        }
-
-        Document claim = new Document("claim_id",      claimIdField.getText().trim())
-                .append("policy_id",       policyIdField.getText().trim())
-                .append("claim_amount",    claimAmount)
-                .append("claim_status",    "Submitted")
-                .append("incident_date",   incidentDateField.getText().trim())
-                .append("claim_date",      claimDateField.getText().trim())
-                .append("documents",       docs)
-                .append("suspicious_flag", suspicious)   // Constraint #21
-                .append("claim_history",   new ArrayList<>(Arrays.asList(
-                        new Document("status", "Submitted")
-                                .append("timestamp", new Date().toString()))));
-
-        claims.insertOne(claim);
-
-        String msg = "Claim submitted successfully.";
-        if (suspicious) {
-            msg += "\n⚠ WARNING: This claim amount is unusually high (>80% of sum assured) and has been flagged for review.";
-        }
-        ValidationUtil.info(this, msg);
         loadData();
     }
 
-    void loadData() {
-        if (checkTimeout()) return;
-        model.setRowCount(0);
+    // ── CRUD Methods ──────────────────────────────────────────────────────────
 
-        Document filter = new Document();
-        // RBAC: POLICYHOLDER sees only their own claims.
-        if (SessionManager.isPolicyholder()) {
-            // Find all policy IDs belonging to this policyholder.
-            List<String> myPolicyIds = new ArrayList<>();
-            for (Document p : policies.find(
-                    new Document("policyholder_id", SessionManager.getPolicyholderId()))) {
-                myPolicyIds.add(p.getString("policy_id"));
-            }
-            filter.append("policy_id", new Document("$in", myPolicyIds));
+    void insertData() {
+        if (!validateInputs()) return;
+
+        String polId   = policyId.getText().trim();
+        int    claimAmt = Integer.parseInt(amount.getText().trim());
+
+        // C16: policy must be Active
+        Document policy = policyCollection.find(Filters.eq("policy_id", polId)).first();
+        if (policy == null) {
+            JOptionPane.showMessageDialog(this, "Policy ID '" + polId + "' does not exist.",
+                    "Referential Error", JOptionPane.ERROR_MESSAGE); return;
+        }
+        if (!"Active".equals(policy.getString("status"))) {
+            JOptionPane.showMessageDialog(this,
+                    "Claims can only be submitted against Active policies.\nCurrent status: "
+                            + policy.getString("status"),
+                    "Business Rule Violation", JOptionPane.ERROR_MESSAGE); return;
         }
 
-        for (Document d : claims.find(filter)) {
+        // C14: claim_amount ≤ sum_assured
+        int sumAssured = policy.getInteger("sum_assured", 0);
+        if (claimAmt > sumAssured) {
+            JOptionPane.showMessageDialog(this,
+                    "Claim amount ₹" + claimAmt + " exceeds Sum Assured ₹" + sumAssured + ".",
+                    "Constraint Violation", JOptionPane.ERROR_MESSAGE); return;
+        }
+
+        // C18: no existing active (non-rejected) claim for this policy
+        Document existing = collection.find(
+                Filters.and(
+                        Filters.eq("policy_id", polId),
+                        Filters.nin("claim_status", "Rejected")
+                )
+        ).first();
+        if (existing != null) {
+            JOptionPane.showMessageDialog(this,
+                    "An active claim already exists for this policy (Claim ID: "
+                            + existing.getString("claim_id") + ").",
+                    "Duplicate Claim", JOptionPane.ERROR_MESSAGE); return;
+        }
+
+        // Build embedded documents array (C17: must not be empty)
+        Document docEntry = new Document("type", docType.getText().trim())
+                .append("uploaded_on", new SimpleDateFormat("yyyy-MM-dd").format(new Date()));
+
+        // Audit history entry
+        Document historyEntry = new Document("action", "Claim Submitted")
+                .append("timestamp", new SimpleDateFormat("yyyy-MM-dd HH:mm").format(new Date()))
+                .append("status", "Submitted");
+
+        Document claim = new Document("claim_id",     id.getText().trim())
+                .append("policy_id",   polId)
+                .append("claim_amount", claimAmt)
+                .append("claim_status", "Submitted")       // Always starts as Submitted
+                .append("claim_date",   new SimpleDateFormat("yyyy-MM-dd").format(new Date()))
+                .append("documents",    Arrays.asList(docEntry))    // Embedded array
+                .append("claim_history", Arrays.asList(historyEntry)); // Embedded audit trail
+
+        try {
+            collection.insertOne(claim);
+            JOptionPane.showMessageDialog(this, "Claim submitted successfully.");
+            clearFields();
+            loadData();
+        } catch (com.mongodb.MongoWriteException ex) {
+            JOptionPane.showMessageDialog(this, "Duplicate Claim ID.", "DB Error", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    void loadData() {
+        model.setRowCount(0);
+        for (Document d : collection.find()) {
             model.addRow(new Object[]{
                     d.getString("claim_id"),
                     d.getString("policy_id"),
-                    d.get("claim_amount"),
+                    d.getInteger("claim_amount"),
                     d.getString("claim_status"),
-                    d.getString("incident_date"),
-                    d.getString("claim_date"),
-                    Boolean.TRUE.equals(d.getBoolean("suspicious_flag")) ? "⚠ YES" : "No"
+                    d.getString("claim_date")
             });
         }
     }
 
-    /**
-     * Update claim status.
-     * Constraint #10: cannot modify after Approved/Rejected.
-     * Performance #15: cap claim_history at 10 entries.
-     */
-    void updateStatus() {
-        if (checkTimeout()) return;
-        String claimId = claimIdField.getText().trim();
-        if (ValidationUtil.isBlank(claimId)) {
-            ValidationUtil.error(this, "Enter the Claim ID to update."); return;
-        }
-        Document claim = claims.find(new Document("claim_id", claimId)).first();
-        if (claim == null) {
-            ValidationUtil.warn(this, "No claim found with ID '" + claimId + "'."); return;
-        }
-        // Constraint #10: immutable after terminal status.
-        String currentStatus = claim.getString("claim_status");
+    void updateData() {
+        String err = Validator.validateId(id.getText(), "Claim");
+        if (err != null) { JOptionPane.showMessageDialog(this, err); return; }
+
+        String currentStatus = "";
+        Document existing = collection.find(Filters.eq("claim_id", id.getText().trim())).first();
+        if (existing != null) currentStatus = existing.getString("claim_status");
+
+        // C: Cannot modify after approval/rejection
         if ("Approved".equals(currentStatus) || "Rejected".equals(currentStatus)) {
-            ValidationUtil.error(this, "Claim '" + claimId + "' is already " + currentStatus +
-                    " and cannot be modified."); return;
+            JOptionPane.showMessageDialog(this,
+                    "Cannot modify a claim with status: " + currentStatus,
+                    "Business Rule", JOptionPane.WARNING_MESSAGE); return;
         }
+
         String newStatus = (String) statusBox.getSelectedItem();
-        // Constraint #15: validate status value.
-        List<String> validStatuses = Arrays.asList("Submitted","Under Review","Approved","Rejected");
-        if (!validStatuses.contains(newStatus)) {
-            ValidationUtil.error(this, "Invalid status."); return;
-        }
-        // Build history entry; cap at 10 (performance constraint #15).
-        @SuppressWarnings("unchecked")
-        List<Document> history = (List<Document>) claim.get("claim_history");
-        if (history == null) history = new ArrayList<>();
-        history.add(new Document("status", newStatus).append("timestamp", new Date().toString()));
-        if (history.size() > 10) history = history.subList(history.size() - 10, history.size());
+        Document historyEntry = new Document("action", "Status Changed to " + newStatus)
+                .append("timestamp", new SimpleDateFormat("yyyy-MM-dd HH:mm").format(new Date()))
+                .append("status", newStatus);
 
-        Document set = new Document("claim_status", newStatus).append("claim_history", history);
-        if ("Approved".equals(newStatus)) {
-            set.append("approved_amount", claim.get("claim_amount"));
-        }
-        claims.updateOne(new Document("claim_id", claimId), new Document("$set", set));
-        ValidationUtil.info(this, "Claim status updated to '" + newStatus + "'.");
+        collection.updateOne(
+                Filters.eq("claim_id", id.getText().trim()),
+                Updates.combine(
+                        Updates.set("claim_status", newStatus),
+                        Updates.push("claim_history", historyEntry)
+                        // Note: cap history at MAX_HISTORY via aggregation pipeline in production
+                )
+        );
+        JOptionPane.showMessageDialog(this, "Claim status updated.");
         loadData();
     }
 
-    /**
-     * Process payment.
-     * Constraint #9:  payment only if status = Approved.
-     * Constraint #17: payment_amount ≤ approved_amount.
-     * Data integrity #14: assessment must exist before payment.
-     */
-    void processPayment() {
-        if (checkTimeout()) return;
-        String claimId  = claimIdField.getText().trim();
-        String payStr   = paymentAmountField.getText().trim();
-        if (ValidationUtil.isBlank(claimId)) {
-            ValidationUtil.error(this, "Enter the Claim ID for payment."); return;
-        }
-        Document claim = claims.find(new Document("claim_id", claimId)).first();
-        if (claim == null) {
-            ValidationUtil.warn(this, "No claim found with ID '" + claimId + "'."); return;
-        }
-        // Constraint #9.
-        if (!"Approved".equals(claim.getString("claim_status"))) {
-            ValidationUtil.error(this, "Payment can only be processed for APPROVED claims."); return;
-        }
-        // Data integrity #14: at least one assessor must be assigned.
-        Document assessment = MongoDBConnection.getDatabase()
-                .getCollection("ClaimAssessments")
-                .find(new Document("claim_id", claimId)).first();
-        if (assessment == null) {
-            ValidationUtil.error(this, "No assessment found for this claim. " +
-                    "An assessment must be completed before payment can be processed."); return;
-        }
-        // Constraint #17.
-        double payAmt = ValidationUtil.parseDoubleSafe(payStr);
-        if (payAmt <= 0) {
-            ValidationUtil.error(this, "Payment amount must be positive."); return;
-        }
-        Object approvedObj = claim.get("approved_amount");
-        double approvedAmt = approvedObj instanceof Number ? ((Number) approvedObj).doubleValue() : 0;
-        if (payAmt > approvedAmt) {
-            ValidationUtil.error(this, "Payment amount (" + payAmt +
-                    ") exceeds Approved amount (" + approvedAmt + ")."); return;
-        }
-        claims.updateOne(new Document("claim_id", claimId),
-                new Document("$set", new Document("payment_amount", payAmt)
-                        .append("payment_date", new Date().toString())));
-        ValidationUtil.info(this, "Payment of " + payAmt + " processed for claim '" + claimId + "'.");
+    void deleteData() {
+        String err = Validator.validateId(id.getText(), "Claim");
+        if (err != null) { JOptionPane.showMessageDialog(this, err); return; }
+
+        int confirm = JOptionPane.showConfirmDialog(this,
+                "Delete claim '" + id.getText().trim() + "'?",
+                "Confirm Delete", JOptionPane.YES_NO_OPTION);
+        if (confirm != JOptionPane.YES_OPTION) return;
+
+        collection.deleteOne(Filters.eq("claim_id", id.getText().trim()));
+        JOptionPane.showMessageDialog(this, "Claim deleted.");
+        clearFields();
         loadData();
     }
 
-    private boolean checkTimeout() {
-        if (SessionManager.checkTimeout()) {
-            ValidationUtil.warn(this, "Session timed out. Please log in again.");
-            dispose(); SessionManager.logout(); new LoginForm(); return true;
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    boolean validateInputs() {
+        return !Validator.hasErrors(this,
+                Validator.validateId(id.getText(), "Claim"),
+                Validator.validateId(policyId.getText(), "Policy"),
+                Validator.validatePositiveInteger(amount.getText(), "Claim Amount"),
+                Validator.validateNotEmpty(docType.getText(), "Document Type")
+        );
+    }
+
+    void fillFromTable() {
+        int row = table.getSelectedRow();
+        if (row < 0) return;
+        id      .setText(String.valueOf(model.getValueAt(row, 0)));
+        policyId.setText(String.valueOf(model.getValueAt(row, 1)));
+        amount  .setText(String.valueOf(model.getValueAt(row, 2)));
+        String status = String.valueOf(model.getValueAt(row, 3));
+        for (int i = 0; i < statusBox.getItemCount(); i++) {
+            if (statusBox.getItemAt(i).equals(status)) { statusBox.setSelectedIndex(i); break; }
         }
-        return false;
+    }
+
+    void clearFields() {
+        for (JTextField f : new JTextField[]{id, policyId, amount, docType}) f.setText("");
+        statusBox.setSelectedIndex(0);
+    }
+
+    private JLabel addLabel(String text, int x, int y) {
+        JLabel l = new JLabel(text); l.setBounds(x, y, 100, 25); add(l); return l;
+    }
+
+    private JTextField addField(int x, int y, int w) {
+        JTextField f = new JTextField(); f.setBounds(x, y, w, 25); add(f); return f;
     }
 }

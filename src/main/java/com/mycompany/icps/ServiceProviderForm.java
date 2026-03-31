@@ -3,123 +3,111 @@ package com.mycompany.icps;
 import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
 import com.mongodb.client.*;
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.IndexOptions;
+import com.mongodb.client.model.Updates;
 import org.bson.Document;
+import java.util.Arrays;
 
 /**
- * ServiceProviderForm — manages the ServiceProviders collection.
+ * ServiceProviderForm — CRUD interface for the ServiceProviders collection.
  *
- * Constraints enforced:
- *  #19 provider_id unique
- *  #20 approval_status ∈ {Approved, Pending, Rejected}
- *  #1  Phone = 10 digits
- *  #4  Name cannot be empty
- *  RBAC: only ADMIN can approve/reject; AGENT can view.
- *  Session timeout checked on every action.
+ * Applied Constraints:
+ *  C19 : provider_id must be unique (unique index)
+ *  C20 : approval_status ∈ {Approved, Pending, Rejected}
+ *  C3  : Phone must be exactly 10 digits
+ *  C2  : Name cannot be empty
+ *
+ * NoSQL Pattern:
+ *  - provider_type is stored as a string enum (Hospital, Clinic, Pharmacy, Lab)
+ *  - Indexed on provider_type for query pattern: "find all hospitals"
  */
 public class ServiceProviderForm extends JFrame {
 
-    private JTextField  idField, nameField, typeField, phoneField;
-    private JComboBox<String> approvalBox;
+    private static final String[] PROVIDER_TYPES  = {"Hospital","Clinic","Pharmacy","Lab","Other"};
+    private static final String[] APPROVAL_STATUS = {"Pending","Approved","Rejected"};
+
+    private JTextField id, name, phone;
+    private JComboBox<String> typeBox, approvalBox;
     private JTable table;
     private DefaultTableModel model;
     private MongoCollection<Document> collection;
 
     public ServiceProviderForm() {
         setTitle("Service Providers");
-        setSize(700, 430);
+        setSize(680, 440);
         setLayout(null);
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
 
         collection = MongoDBConnection.getDatabase().getCollection("ServiceProviders");
 
-        // ── Labels ──────────────────────────────────────────────────────
-        String[] labels = {"Provider ID", "Name", "Type", "Phone", "Approval Status"};
-        int[]    labelX = {20, 130, 250, 360, 470};
-        for (int i = 0; i < labels.length; i++) {
-            JLabel l = new JLabel(labels[i]); l.setBounds(labelX[i], 5, 110, 15); add(l);
-        }
+        // Unique index on provider_id (C19)
+        collection.createIndex(new Document("provider_id", 1), new IndexOptions().unique(true));
+        // Index on provider_type for common filter queries
+        collection.createIndex(new Document("provider_type", 1));
 
-        // ── Fields ──────────────────────────────────────────────────────
-        idField      = new JTextField(); idField.setBounds(20,  22, 100, 25); add(idField);
-        nameField    = new JTextField(); nameField.setBounds(130, 22, 100, 25); add(nameField);
-        typeField    = new JTextField(); typeField.setBounds(250,  22, 100, 25); add(typeField);
-        phoneField   = new JTextField(); phoneField.setBounds(360, 22, 100, 25); add(phoneField);
+        // --- Labels & Fields ---
+        addLabel("Provider ID:",  20,  20); id   = addField(130,  20, 110);
+        addLabel("Name:",         20,  55); name = addField(130,  55, 200);
+        addLabel("Phone:",        20,  90); phone= addField(130,  90, 130);
+        addLabel("Type:",         20, 125);
+        typeBox = new JComboBox<>(PROVIDER_TYPES);
+        typeBox.setBounds(130, 125, 140, 25); add(typeBox);
+        addLabel("Approval:",     20, 160);
+        approvalBox = new JComboBox<>(APPROVAL_STATUS);
+        approvalBox.setBounds(130, 160, 120, 25); add(approvalBox);
 
-        // Constraint #20: approval_status dropdown.
-        approvalBox  = new JComboBox<>(new String[]{"Pending", "Approved", "Rejected"});
-        approvalBox.setBounds(470, 22, 120, 25); add(approvalBox);
+        // --- Buttons ---
+        JButton insert = new JButton("Insert"); insert.setBounds(20,  200, 90, 28); add(insert);
+        JButton view   = new JButton("View");   view  .setBounds(120, 200, 90, 28); add(view);
+        JButton update = new JButton("Update"); update.setBounds(220, 200, 90, 28); add(update);
+        JButton delete = new JButton("Delete"); delete.setBounds(320, 200, 90, 28); add(delete);
+        JButton clear  = new JButton("Clear");  clear .setBounds(420, 200, 90, 28); add(clear);
 
-        // ── Buttons ─────────────────────────────────────────────────────
-        JButton insert = new JButton("Insert"); insert.setBounds(20,  60, 80, 25); add(insert);
-        JButton view   = new JButton("View");   view.setBounds(110,  60, 80, 25); add(view);
-        JButton update = new JButton("Update"); update.setBounds(200, 60, 90, 25); add(update);
-        JButton delete = new JButton("Delete"); delete.setBounds(300, 60, 90, 25); add(delete);
-
-        // RBAC: only ADMIN can insert/update/delete service providers.
-        boolean isAdmin = SessionManager.isAdmin();
-        insert.setEnabled(isAdmin);
-        update.setEnabled(isAdmin);
-        delete.setEnabled(isAdmin);
-
-        // ── Table ────────────────────────────────────────────────────────
+        // --- Table ---
         model = new DefaultTableModel(
-                new String[]{"ID", "Name", "Type", "Phone", "Approval"}, 0);
+                new String[]{"Provider ID", "Name", "Type", "Phone", "Approval"}, 0) {
+            @Override public boolean isCellEditable(int r, int c) { return false; }
+        };
         table = new JTable(model);
+        table.getSelectionModel().addListSelectionListener(e -> fillFromTable());
         JScrollPane sp = new JScrollPane(table);
-        sp.setBounds(20, 100, 640, 260);
+        sp.setBounds(20, 240, 630, 170);
         add(sp);
 
         insert.addActionListener(e -> insertData());
-        view.addActionListener(e -> loadData());
+        view  .addActionListener(e -> loadData());
         update.addActionListener(e -> updateData());
         delete.addActionListener(e -> deleteData());
+        clear .addActionListener(e -> clearFields());
 
         setVisible(true);
-    }
-
-    // ── Validation ────────────────────────────────────────────────────────
-
-    private boolean validateInsert() {
-        String pid    = idField.getText().trim();
-        String pname  = nameField.getText().trim();
-        String type   = typeField.getText().trim();
-        String phone  = phoneField.getText().trim();
-
-        // Constraint #4: Name not empty.
-        if (ValidationUtil.isBlank(pid) || ValidationUtil.isBlank(pname) || ValidationUtil.isBlank(type)) {
-            ValidationUtil.error(this, "Provider ID, Name, and Type are all required."); return false;
-        }
-        // Constraint #1: Phone 10 digits.
-        if (!ValidationUtil.isValidPhone(phone)) {
-            ValidationUtil.error(this, "Phone must be exactly 10 digits."); return false;
-        }
-        // Constraint #19: provider_id unique.
-        if (collection.find(new Document("provider_id", pid)).first() != null) {
-            ValidationUtil.error(this, "Provider ID '" + pid + "' already exists."); return false;
-        }
-        return true;
-    }
-
-    // ── CRUD ──────────────────────────────────────────────────────────────
-
-    void insertData() {
-        if (checkTimeout()) return;
-        if (!validateInsert()) return;
-
-        String approvalStatus = (String) approvalBox.getSelectedItem(); // Constraint #20
-
-        collection.insertOne(new Document("provider_id",     idField.getText().trim())
-                .append("name",            nameField.getText().trim())
-                .append("provider_type",   typeField.getText().trim())
-                .append("phone",           phoneField.getText().trim())
-                .append("approval_status", approvalStatus));
-
-        ValidationUtil.info(this, "Service Provider inserted successfully.");
         loadData();
     }
 
+    // ── CRUD Methods ──────────────────────────────────────────────────────────
+
+    void insertData() {
+        if (!validateInputs()) return;
+
+        Document doc = new Document("provider_id",      id.getText().trim())
+                .append("name",            name.getText().trim())
+                .append("phone",           phone.getText().trim())
+                .append("provider_type",   (String) typeBox.getSelectedItem())
+                .append("approval_status", (String) approvalBox.getSelectedItem());
+
+        try {
+            collection.insertOne(doc);
+            JOptionPane.showMessageDialog(this, "Service provider added successfully.");
+            clearFields();
+            loadData();
+        } catch (com.mongodb.MongoWriteException ex) {
+            JOptionPane.showMessageDialog(this, "Duplicate Provider ID.",
+                    "DB Error", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
     void loadData() {
-        if (checkTimeout()) return;
         model.setRowCount(0);
         for (Document d : collection.find()) {
             model.addRow(new Object[]{
@@ -133,54 +121,72 @@ public class ServiceProviderForm extends JFrame {
     }
 
     void updateData() {
-        if (checkTimeout()) return;
-        String pid = idField.getText().trim();
-        if (ValidationUtil.isBlank(pid)) {
-            ValidationUtil.error(this, "Enter Provider ID to update."); return;
-        }
-        if (collection.find(new Document("provider_id", pid)).first() == null) {
-            ValidationUtil.warn(this, "No provider found with ID '" + pid + "'."); return;
-        }
-        Document set = new Document();
-        String phone = phoneField.getText().trim();
-        if (!phone.isEmpty()) {
-            if (!ValidationUtil.isValidPhone(phone)) {
-                ValidationUtil.error(this, "Phone must be exactly 10 digits."); return;
-            }
-            set.append("phone", phone);
-        }
-        // Constraint #20: validate approval_status.
-        String approval = (String) approvalBox.getSelectedItem();
-        set.append("approval_status", approval);
+        if (!validateInputs()) return;
 
-        if (set.isEmpty()) {
-            ValidationUtil.warn(this, "No fields to update."); return;
-        }
-        collection.updateOne(new Document("provider_id", pid), new Document("$set", set));
-        ValidationUtil.info(this, "Provider updated.");
+        collection.updateOne(
+                Filters.eq("provider_id", id.getText().trim()),
+                Updates.combine(
+                        Updates.set("phone",           phone.getText().trim()),
+                        Updates.set("provider_type",   (String) typeBox.getSelectedItem()),
+                        Updates.set("approval_status", (String) approvalBox.getSelectedItem())
+                )
+        );
+        JOptionPane.showMessageDialog(this, "Service provider updated.");
         loadData();
     }
 
     void deleteData() {
-        if (checkTimeout()) return;
-        String pid = idField.getText().trim();
-        if (ValidationUtil.isBlank(pid)) {
-            ValidationUtil.error(this, "Enter Provider ID to delete."); return;
-        }
-        if (collection.find(new Document("provider_id", pid)).first() == null) {
-            ValidationUtil.warn(this, "No provider found with ID '" + pid + "'."); return;
-        }
-        if (!ValidationUtil.confirm(this, "Delete provider '" + pid + "'?")) return;
-        collection.deleteOne(new Document("provider_id", pid));
-        ValidationUtil.info(this, "Provider deleted.");
+        String err = Validator.validateId(id.getText(), "Provider");
+        if (err != null) { JOptionPane.showMessageDialog(this, err); return; }
+
+        int confirm = JOptionPane.showConfirmDialog(this,
+                "Delete provider '" + id.getText().trim() + "'?",
+                "Confirm Delete", JOptionPane.YES_NO_OPTION);
+        if (confirm != JOptionPane.YES_OPTION) return;
+
+        collection.deleteOne(Filters.eq("provider_id", id.getText().trim()));
+        JOptionPane.showMessageDialog(this, "Service provider deleted.");
+        clearFields();
         loadData();
     }
 
-    private boolean checkTimeout() {
-        if (SessionManager.checkTimeout()) {
-            ValidationUtil.warn(this, "Session timed out. Please log in again.");
-            dispose(); SessionManager.logout(); new LoginForm(); return true;
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    boolean validateInputs() {
+        return !Validator.hasErrors(this,
+                Validator.validateId(id.getText(), "Provider"),
+                Validator.validateNotEmpty(name.getText(), "Name"),
+                Validator.validatePhone(phone.getText())
+        );
+    }
+
+    void fillFromTable() {
+        int row = table.getSelectedRow();
+        if (row < 0) return;
+        id   .setText(String.valueOf(model.getValueAt(row, 0)));
+        name .setText(String.valueOf(model.getValueAt(row, 1)));
+        phone.setText(String.valueOf(model.getValueAt(row, 3)));
+        String tp = String.valueOf(model.getValueAt(row, 2));
+        for (int i = 0; i < typeBox.getItemCount(); i++) {
+            if (typeBox.getItemAt(i).equals(tp)) { typeBox.setSelectedIndex(i); break; }
         }
-        return false;
+        String ap = String.valueOf(model.getValueAt(row, 4));
+        for (int i = 0; i < approvalBox.getItemCount(); i++) {
+            if (approvalBox.getItemAt(i).equals(ap)) { approvalBox.setSelectedIndex(i); break; }
+        }
+    }
+
+    void clearFields() {
+        for (JTextField f : new JTextField[]{id, name, phone}) f.setText("");
+        typeBox.setSelectedIndex(0);
+        approvalBox.setSelectedIndex(0);
+    }
+
+    private JLabel addLabel(String text, int x, int y) {
+        JLabel l = new JLabel(text); l.setBounds(x, y, 110, 25); add(l); return l;
+    }
+
+    private JTextField addField(int x, int y, int w) {
+        JTextField f = new JTextField(); f.setBounds(x, y, w, 25); add(f); return f;
     }
 }

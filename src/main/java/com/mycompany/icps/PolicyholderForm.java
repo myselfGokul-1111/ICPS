@@ -3,241 +3,208 @@ package com.mycompany.icps;
 import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
 import com.mongodb.client.*;
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.IndexOptions;
+import com.mongodb.client.model.Updates;
 import org.bson.Document;
 
 /**
- * PolicyholderForm — manages the Policyholders collection.
+ * PolicyholderForm — CRUD interface for the Policyholders collection.
  *
- * Constraints enforced:
- *  #1  Phone = 10 digits
- *  #2  Email must be unique (MongoDB unique index + pre-check)
- *  #3  policyholder_id must be unique
- *  #4  Name cannot be empty
- *  #5  Age must be > 18
- *  #6  Gender ∈ {Male, Female, Other}
- *  #18 Email format validation
- *  #20 Phone unique across users
- *  RBAC: POLICYHOLDER sees only their own record; ADMIN/AGENT see all.
- *  Session timeout checked on every action.
+ * Applied Constraints:
+ *  C1 : policyholder_id must be unique (unique index)
+ *  C2 : Name cannot be empty
+ *  C3 : Phone must be exactly 10 digits
+ *  C4 : Email must follow standard format and be unique (unique index)
+ *  C5 : Phone numbers must be unique across users (unique index)
  *
- * FIX (original bug): view button had insert.setBounds(...) → corrected to
- * view.setBounds(...) so the View button is placed properly.
+ * Embedded sub-document: address (city, state) — demonstrates NoSQL embedding.
  */
 public class PolicyholderForm extends JFrame {
 
-    private JTextField  idField, nameField, phoneField, emailField, ageField;
-    private JComboBox<String> genderBox;
+    private JTextField id, name, phone, email, city, state;
     private JTable table;
     private DefaultTableModel model;
     private MongoCollection<Document> collection;
 
     public PolicyholderForm() {
         setTitle("Policyholders");
-        setSize(700, 450);
+        setSize(680, 460);
         setLayout(null);
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
 
-        // RBAC: POLICYHOLDER may not open this form to browse all records.
-        if (SessionManager.isPolicyholder()) {
-            // Show only their own data — we reuse this form but restrict later.
-        }
-
         collection = MongoDBConnection.getDatabase().getCollection("Policyholders");
 
-        // ── Labels ──────────────────────────────────────────────────────────
-        int lx = 20, ly = 5, lh = 15, gap = 110;
-        String[] labels = {"PH ID", "Name", "Phone", "Email", "Age", "Gender"};
-        for (int i = 0; i < labels.length; i++) {
-            JLabel l = new JLabel(labels[i]);
-            l.setBounds(lx + i * gap, ly, 100, lh);
-            add(l);
-        }
+        // Ensure unique indexes (C1, C4, C5)
+        collection.createIndex(
+                new Document("policyholder_id", 1),
+                new IndexOptions().unique(true));
+        collection.createIndex(
+                new Document("email", 1),
+                new IndexOptions().unique(true));
+        collection.createIndex(
+                new Document("phone", 1),
+                new IndexOptions().unique(true));
 
-        // ── Fields ──────────────────────────────────────────────────────────
-        idField    = new JTextField(); idField.setBounds(20,  22, 100, 25); add(idField);
-        nameField  = new JTextField(); nameField.setBounds(130, 22, 100, 25); add(nameField);
-        phoneField = new JTextField(); phoneField.setBounds(240, 22, 100, 25); add(phoneField);
-        emailField = new JTextField(); emailField.setBounds(350, 22, 130, 25); add(emailField);
-        ageField   = new JTextField(); ageField.setBounds(490,  22, 50,  25); add(ageField);
+        // --- Labels ---
+        addLabel("PH ID:",    20,  20);
+        addLabel("Name:",     20,  55);
+        addLabel("Phone:",    20,  90);
+        addLabel("Email:",    20, 125);
+        addLabel("City:",     20, 160);
+        addLabel("State:",    20, 195);
 
-        genderBox  = new JComboBox<>(new String[]{"Male", "Female", "Other"});
-        genderBox.setBounds(550, 22, 90, 25); add(genderBox);
+        // --- Input fields ---
+        id    = addField(100,  20, 120);
+        name  = addField(100,  55, 200);
+        phone = addField(100,  90, 140);
+        email = addField(100, 125, 250);
+        city  = addField(100, 160, 150);
+        state = addField(100, 195, 150);
 
-        // ── Buttons ─────────────────────────────────────────────────────────
-        JButton insert = new JButton("Insert"); insert.setBounds(20,  60, 80, 25); add(insert);
-        JButton view   = new JButton("View");   view.setBounds(110,  60, 80, 25); add(view);   // FIX: was insert.setBounds(...)
-        JButton update = new JButton("Update"); update.setBounds(200, 60, 90, 25); add(update);
-        JButton delete = new JButton("Delete"); delete.setBounds(300, 60, 90, 25); add(delete);
+        // --- Buttons ---
+        JButton insert = new JButton("Insert"); insert.setBounds(20,  235, 90, 28); add(insert);
+        JButton view   = new JButton("View");   view  .setBounds(120, 235, 90, 28); add(view);
+        JButton update = new JButton("Update"); update.setBounds(220, 235, 90, 28); add(update);
+        JButton delete = new JButton("Delete"); delete.setBounds(320, 235, 90, 28); add(delete);
+        JButton clear  = new JButton("Clear");  clear .setBounds(420, 235, 90, 28); add(clear);
 
-        // Disable insert/update/delete for POLICYHOLDER role.
-        boolean readOnly = SessionManager.isPolicyholder();
-        insert.setEnabled(!readOnly);
-        update.setEnabled(!readOnly);
-        delete.setEnabled(!readOnly);
-
-        // ── Table ────────────────────────────────────────────────────────────
+        // --- Table ---
         model = new DefaultTableModel(
-                new String[]{"ID", "Name", "Phone", "Email", "Age", "Gender"}, 0);
+                new String[]{"PH ID", "Name", "Phone", "Email", "City", "State"}, 0) {
+            @Override public boolean isCellEditable(int r, int c) { return false; }
+        };
         table = new JTable(model);
+        table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        table.getSelectionModel().addListSelectionListener(e -> fillFromTable());
         JScrollPane sp = new JScrollPane(table);
-        sp.setBounds(20, 100, 640, 280);
+        sp.setBounds(20, 275, 630, 150);
         add(sp);
 
-        // ── Wire listeners ────────────────────────────────────────────────────
         insert.addActionListener(e -> insertData());
-        view.addActionListener(e -> loadData());
+        view  .addActionListener(e -> loadData());
         update.addActionListener(e -> updateData());
         delete.addActionListener(e -> deleteData());
+        clear .addActionListener(e -> clearFields());
 
         setVisible(true);
-    }
-
-    // ── Validation ────────────────────────────────────────────────────────────
-
-    private boolean validateInsert() {
-        String pid   = idField.getText().trim();
-        String pname = nameField.getText().trim();
-        String ph    = phoneField.getText().trim();
-        String em    = emailField.getText().trim();
-        String ageStr = ageField.getText().trim();
-        String gender = (String) genderBox.getSelectedItem();
-
-        // Constraint #4: Name not empty.
-        if (ValidationUtil.isBlank(pid) || ValidationUtil.isBlank(pname)) {
-            ValidationUtil.error(this, "ID and Name are required."); return false;
-        }
-        // Constraint #1: Phone 10 digits.
-        if (!ValidationUtil.isValidPhone(ph)) {
-            ValidationUtil.error(this, "Phone must be exactly 10 digits."); return false;
-        }
-        // Constraint #18: Email format.
-        if (!ValidationUtil.isValidEmail(em)) {
-            ValidationUtil.error(this, "Enter a valid email (e.g. user@example.com)."); return false;
-        }
-        // Constraint #5: Age > 18.
-        int age = ValidationUtil.parseIntSafe(ageStr);
-        if (age == -1) {
-            ValidationUtil.error(this, "Age must be a number."); return false;
-        }
-        if (!ValidationUtil.isAdult(age)) {
-            ValidationUtil.error(this, "Age must be greater than 18."); return false;
-        }
-        // Constraint #6: Gender.
-        if (!ValidationUtil.isValidGender(gender)) {
-            ValidationUtil.error(this, "Gender must be Male, Female, or Other."); return false;
-        }
-        // Constraint #3: policyholder_id unique.
-        if (collection.find(new Document("policyholder_id", pid)).first() != null) {
-            ValidationUtil.error(this, "Policyholder ID '" + pid + "' already exists."); return false;
-        }
-        // Constraint #2: Email unique.
-        if (collection.find(new Document("email", em)).first() != null) {
-            ValidationUtil.error(this, "Email '" + em + "' is already registered."); return false;
-        }
-        // Constraint #20: Phone unique across policyholders.
-        if (collection.find(new Document("phone", ph)).first() != null) {
-            ValidationUtil.error(this, "Phone '" + ph + "' is already registered."); return false;
-        }
-        return true;
-    }
-
-    // ── CRUD ─────────────────────────────────────────────────────────────────
-
-    void insertData() {
-        if (checkTimeout()) return;
-        if (!validateInsert()) return;
-
-        Document doc = new Document("policyholder_id", idField.getText().trim())
-                .append("name",   nameField.getText().trim())
-                .append("phone",  phoneField.getText().trim())
-                .append("email",  emailField.getText().trim())
-                .append("age",    ValidationUtil.parseIntSafe(ageField.getText()))
-                .append("gender", genderBox.getSelectedItem());
-
-        collection.insertOne(doc);
-        ValidationUtil.info(this, "Policyholder inserted successfully.");
         loadData();
     }
 
-    void loadData() {
-        if (checkTimeout()) return;
-        model.setRowCount(0);
+    // ── CRUD Methods ──────────────────────────────────────────────────────────
 
-        // RBAC #4: POLICYHOLDER sees only their own record.
-        Document filter = new Document();
-        if (SessionManager.isPolicyholder()) {
-            filter.append("policyholder_id", SessionManager.getPolicyholderId());
+    void insertData() {
+        if (!validateInputs()) return;
+
+        // Check duplicate manually for friendly error (index will also enforce)
+        if (collection.find(Filters.eq("policyholder_id", id.getText().trim())).first() != null) {
+            JOptionPane.showMessageDialog(this, "Policyholder ID already exists.", "Duplicate", JOptionPane.ERROR_MESSAGE);
+            return;
         }
 
-        for (Document d : collection.find(filter)) {
+        // Embedded address sub-document (NoSQL embedding pattern)
+        Document address = new Document("city", city.getText().trim())
+                .append("state", state.getText().trim());
+
+        Document doc = new Document("policyholder_id", id.getText().trim())
+                .append("name",    name.getText().trim())
+                .append("phone",   phone.getText().trim())
+                .append("email",   email.getText().trim())
+                .append("address", address);               // Embedded sub-document
+
+        try {
+            collection.insertOne(doc);
+            JOptionPane.showMessageDialog(this, "Policyholder inserted successfully.");
+            clearFields();
+            loadData();
+        } catch (com.mongodb.MongoWriteException ex) {
+            JOptionPane.showMessageDialog(this, "Duplicate email or phone: " + ex.getMessage(),
+                    "DB Error", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    void loadData() {
+        model.setRowCount(0);
+        for (Document d : collection.find()) {
+            Document addr = d.get("address", Document.class);
             model.addRow(new Object[]{
                     d.getString("policyholder_id"),
                     d.getString("name"),
                     d.getString("phone"),
                     d.getString("email"),
-                    d.getInteger("age"),
-                    d.getString("gender")
+                    addr != null ? addr.getString("city")  : "",
+                    addr != null ? addr.getString("state") : ""
             });
         }
     }
 
     void updateData() {
-        if (checkTimeout()) return;
-        String pid = idField.getText().trim();
-        if (ValidationUtil.isBlank(pid)) {
-            ValidationUtil.error(this, "Enter the Policyholder ID to update."); return;
-        }
-        // Validate phone if provided.
-        String ph = phoneField.getText().trim();
-        if (!ph.isEmpty() && !ValidationUtil.isValidPhone(ph)) {
-            ValidationUtil.error(this, "Phone must be exactly 10 digits."); return;
-        }
-        if (collection.find(new Document("policyholder_id", pid)).first() == null) {
-            ValidationUtil.warn(this, "No record found with ID '" + pid + "'."); return;
-        }
-        Document set = new Document();
-        if (!ph.isEmpty())                        set.append("phone", ph);
-        if (!emailField.getText().trim().isEmpty()) {
-            String em = emailField.getText().trim();
-            if (!ValidationUtil.isValidEmail(em)) {
-                ValidationUtil.error(this, "Enter a valid email."); return;
-            }
-            set.append("email", em);
-        }
-        if (set.isEmpty()) {
-            ValidationUtil.warn(this, "No fields to update."); return;
-        }
-        collection.updateOne(new Document("policyholder_id", pid), new Document("$set", set));
-        ValidationUtil.info(this, "Updated successfully.");
+        String err = Validator.validateId(id.getText(), "Policyholder");
+        if (err != null) { JOptionPane.showMessageDialog(this, err); return; }
+        if (!validateInputs()) return;
+
+        Document address = new Document("city", city.getText().trim())
+                .append("state", state.getText().trim());
+
+        // Only phone, email, and address are updatable (ID is immutable key)
+        collection.updateOne(
+                Filters.eq("policyholder_id", id.getText().trim()),
+                Updates.combine(
+                        Updates.set("phone",   phone.getText().trim()),
+                        Updates.set("email",   email.getText().trim()),
+                        Updates.set("address", address)
+                )
+        );
+        JOptionPane.showMessageDialog(this, "Policyholder updated.");
         loadData();
     }
 
     void deleteData() {
-        if (checkTimeout()) return;
-        String pid = idField.getText().trim();
-        if (ValidationUtil.isBlank(pid)) {
-            ValidationUtil.error(this, "Enter the Policyholder ID to delete."); return;
-        }
-        if (collection.find(new Document("policyholder_id", pid)).first() == null) {
-            ValidationUtil.warn(this, "No record found with ID '" + pid + "'."); return;
-        }
-        if (!ValidationUtil.confirm(this, "Delete policyholder '" + pid + "'?")) return;
-        collection.deleteOne(new Document("policyholder_id", pid));
-        ValidationUtil.info(this, "Deleted successfully.");
+        String err = Validator.validateId(id.getText(), "Policyholder");
+        if (err != null) { JOptionPane.showMessageDialog(this, err); return; }
+
+        int confirm = JOptionPane.showConfirmDialog(this,
+                "Delete policyholder '" + id.getText().trim() + "'?",
+                "Confirm Delete", JOptionPane.YES_NO_OPTION);
+        if (confirm != JOptionPane.YES_OPTION) return;
+
+        collection.deleteOne(Filters.eq("policyholder_id", id.getText().trim()));
+        JOptionPane.showMessageDialog(this, "Policyholder deleted.");
+        clearFields();
         loadData();
     }
 
-    // ── Session helper ────────────────────────────────────────────────────────
+    // ── Helpers ───────────────────────────────────────────────────────────────
 
-    /** Constraint #3 (security): auto-logout on inactivity. */
-    private boolean checkTimeout() {
-        if (SessionManager.checkTimeout()) {
-            ValidationUtil.warn(this, "Session timed out. Please log in again.");
-            dispose();
-            SessionManager.logout();
-            new LoginForm();
-            return true;
-        }
-        return false;
+    boolean validateInputs() {
+        return !Validator.hasErrors(this,
+                Validator.validateId(id.getText(), "Policyholder"),
+                Validator.validateNotEmpty(name.getText(), "Name"),
+                Validator.validatePhone(phone.getText()),
+                Validator.validateEmail(email.getText())
+        );
+    }
+
+    void fillFromTable() {
+        int row = table.getSelectedRow();
+        if (row < 0) return;
+        id   .setText((String) model.getValueAt(row, 0));
+        name .setText((String) model.getValueAt(row, 1));
+        phone.setText((String) model.getValueAt(row, 2));
+        email.setText((String) model.getValueAt(row, 3));
+        city .setText((String) model.getValueAt(row, 4));
+        state.setText((String) model.getValueAt(row, 5));
+    }
+
+    void clearFields() {
+        for (JTextField f : new JTextField[]{id, name, phone, email, city, state}) f.setText("");
+    }
+
+    private JLabel addLabel(String text, int x, int y) {
+        JLabel l = new JLabel(text); l.setBounds(x, y, 75, 25); add(l); return l;
+    }
+
+    private JTextField addField(int x, int y, int w) {
+        JTextField f = new JTextField(); f.setBounds(x, y, w, 25); add(f); return f;
     }
 }
