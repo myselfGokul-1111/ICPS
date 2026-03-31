@@ -1,9 +1,16 @@
 package com.mycompany.icps;
 
-import javax.swing.*;
+import javax.swing.JButton;
+import javax.swing.JFrame;
+import javax.swing.JOptionPane;
+import javax.swing.JScrollPane;
+import javax.swing.JTable;
+import javax.swing.JTextField;
 import javax.swing.table.DefaultTableModel;
-import com.mongodb.client.*;
+
 import org.bson.Document;
+
+import com.mongodb.client.MongoCollection;
 
 public class ServiceProviderForm extends JFrame {
 
