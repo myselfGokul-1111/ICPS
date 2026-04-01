@@ -13,7 +13,7 @@ public class Main {
 
         SwingUtilities.invokeLater(() -> {
             JFrame frame = new JFrame("ICPS — Insurance Claim Processing System");
-            frame.setSize(420, 340);
+            frame.setSize(420, 450);
             frame.setLayout(null);
             frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
 
@@ -23,12 +23,20 @@ public class Main {
             frame.add(title);
 
             String[] labels = {
-                "Policyholders", "Service Providers", "Policies", "Claims", "Assessors"
+                "Policyholders",
+                "Service Providers",
+                "Policies",
+                "Nominees",           // NomineeForm      (C-N1 to C-N6)
+                "Premium Payments",   // PremiumPaymentForm (C-PP1 to C-PP6)
+                "Claims",
+                "Assessors"
             };
             Runnable[] actions = {
                 () -> new PolicyholderForm(),
                 () -> new ServiceProviderForm(),
                 () -> new PolicyForm(),
+                () -> new NomineeForm(),
+                () -> new PremiumPaymentForm(),
                 () -> new ClaimForm(),
                 () -> new AssessorForm()
             };
