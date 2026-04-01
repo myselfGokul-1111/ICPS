@@ -19,9 +19,14 @@ import java.util.List;
  *  C9  : sum_assured > premium_amount
  *  C10 : policy_status ∈ {Active, Expired, Cancelled}
  *  C11 : Referenced policyholder_id must exist in Policyholders
+ *  C12 : Referenced agent_id must exist in Agents (NEW — referential integrity)
  *
- * Embedded sub-document: agent (agent_id, name) — avoids a separate Agents join.
- * Embedded array: nominees (name, relationship, percentage) — nominee total must = 100%.
+ * Embedded sub-document: agent{agent_id, name} — snapshot of agent at time of
+ *   policy creation. The standalone Agents collection is the source of truth;
+ *   the embedded snapshot avoids a join on every policy read. agent_id is
+ *   validated against the Agents collection before insertion.
+ * Standalone Nominees collection handles nominee CRUD separately (NomineeForm).
+ * Standalone PremiumPayments collection handles payment CRUD (PremiumPaymentForm).
  */
 public class PolicyForm extends JFrame {
 
@@ -34,6 +39,7 @@ public class PolicyForm extends JFrame {
     private DefaultTableModel model;
     private MongoCollection<Document> collection;
     private MongoCollection<Document> phCollection;
+    private MongoCollection<Document> agentCollection;
 
     public PolicyForm() {
         setTitle("Policies");
@@ -42,7 +48,8 @@ public class PolicyForm extends JFrame {
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
 
         collection  = MongoDBConnection.getDatabase().getCollection("Policies");
-        phCollection = MongoDBConnection.getDatabase().getCollection("Policyholders");
+        phCollection    = MongoDBConnection.getDatabase().getCollection("Policyholders");
+        agentCollection = MongoDBConnection.getDatabase().getCollection("Agents");
 
         // Unique index on policy_id (C7)
         collection.createIndex(new Document("policy_id", 1), new IndexOptions().unique(true));
@@ -102,7 +109,18 @@ public class PolicyForm extends JFrame {
             return;
         }
 
-        // Embedded agent sub-document (avoids separate Agents collection lookup)
+        // C12: referenced agent must exist in Agents collection
+        String aId = agentId.getText().trim();
+        Document agentDoc = agentCollection.find(Filters.eq("agent_id", aId)).first();
+        if (!aId.isEmpty() && agentDoc == null) {
+            JOptionPane.showMessageDialog(this,
+                    "Agent ID '" + aId + "' does not exist in Agents collection.",
+                    "Referential Error", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+
+        // Embedded agent sub-document — snapshot for fast policy reads;
+        // agent_id validated above against standalone Agents collection
         Document agent = new Document("agent_id",   agentId.getText().trim())
                 .append("name", agentName.getText().trim());
 
